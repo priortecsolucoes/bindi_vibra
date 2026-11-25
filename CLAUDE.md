@@ -29,67 +29,53 @@ e os copia (mantendo o nome original) para a **Pasta Express** configurada — s
 ## This project (Bindi - Vibra)
 
 ### O que é
-Bot Python (Selenium) que coleta os pedidos do **Canal de Negócios Vibra**
-(`cn.vibraenergia.com.br/consultar-pedidos/#/meus-pedidos`) para a operação da BindiLog: faz
-login (SSO Keycloak), lê a lista "Meus pedidos", abre cada pedido e coleta, por produto, nome,
-código, base, quantidade (L), quantidade pendente (L) e se o item foi **aprovado** (ícone de
-lixeira `delete`) ou **bloqueado** (ícone `do_disturb_alt`).
+Bot Python (Selenium) que confere no **Canal de Negócios Vibra** se os pedidos da BindiLog estão
+**autorizados**. Integração com o **Portal Bindi Log** (`C:\Priortec\Bindi-PAINEL`): busca os itens
+pendentes em `GET /api/rpa/vibra/pendentes` (pedido, nº na Vibra, unidade com **CNPJ** `stationTaxId`
+e nome na distribuidora `stationDistributorName`, produto, quantidade solicitada, `distributorStatus` e
+`authorizedQtyM3` atuais) e reporta em `POST /api/rpa/vibra/situacao`
+(`{items: [{distributorOrderNumber, productName, quantityLiters, approved, invoiced}]}`; o portal grava
+`order_item.distributor_status = 'autorizado'` + `authorized_qty_m3`; resposta `{updated, notFound, failed}`).
 
-Integração com o **Portal Bindi Log** (`C:\Priortec\Bindi-PAINEL`), mesmo desenho do agente
-Ipiranga (`C:\Priortec\Bind-Rpa`): o bot busca os pedidos pendentes em
-`GET /api/rpa/vibra/pendentes` (pedido, unidade, produto, quantidade solicitada), abre só esses
-pedidos, classifica cada item (autorizado total/parcial, bloqueado, não encontrado na Vibra —
-`ProcessModule._classify`) e reporta em `POST /api/rpa/vibra/situacao`
-(`{items: [{distributorOrderNumber, productName, quantityLiters, approved, invoiced}]}`). O portal grava
-`order_item.distributor_status` = `autorizado` (+ `authorized_qty_m3`), `bloqueado` ou `faturado`
-(pedido "Totalmente Faturado" na Vibra; estado final — sai de `/pendentes`, que agora devolve
-também os itens `autorizado` para o bot perceber o faturamento). A resposta traz
-`{updated, notFound, failed}`: item recusado (ex.: quantidade na Vibra maior que a solicitada, regra
-`ck_item_qty_auth`) vai em `failed`, não impede os demais e aparece como `[ERRO]` no log; a unidade
-vem do próprio pedido no portal (`transport_order.station_id`). O casamento do produto é por nome
-na distribuidora (`product_distributor_name` da VIBRA, senão `product.name`). A lista coletada
-também vai para `pedidos_vibra.csv`.
-
-**Login por unidade:** cada unidade tem seu próprio login na Vibra. Usuário, senha e o código de
-**2FA** (enviado por e-mail pela Vibra) vêm do cadastro de Unidades do portal
-(`station.distributor_login_username/password/token`, migração 026 do painel) via
-`GET /api/rpa/vibra/unidades/{id}/login`. Unidade sem usuário/senha no portal usa
-`VIBRA_USUARIO`/`VIBRA_SENHA` do `.env` (mesmo login do projeto Bindi - Cadastro). Fluxo: o bot limpa o token (`DELETE` na mesma rota),
-pede um ticket à **Vibra Token API** (projeto `C:\Priortec\Bindi-Email`, `POST /token/prepare`,
-antes de enviar a senha) e faz login; se cair no 2FA, lê o código no Gmail (`GET /token`,
-long-poll até `TOKEN_TIMEOUT_S`, padrão 120) e o digita. Se o e-mail não chegar ou o código não for
-aceito, consulta a rota do portal a cada 5s até o usuário informar o código no campo
-"Token Login Dist." da tela de Unidades (`MFA_WAIT_SECONDS`, padrão 180). `VIBRA_TOKEN_API_URL=0`
-desliga a leitura do e-mail; `VIBRA_TOKEN_API_TOKEN` = `API_TOKEN` do serviço no Railway.
-Perfil do Chrome (`chrome_profile/station_<id>`) e cookies (`vibra_cookies_<id>.json`) são
-separados por unidade, pra reaproveitar a sessão do SSO sem misturar logins.
+**Onde confere (desde 25/11/2026):** a tela "Pedidos > Consultar" ("Meus pedidos") não mostra todos os
+postos, então a conferência é na **Lista de Remessas** da tela **Programação FOB > Cadastrar** (a mesma
+do projeto `C:\Priortec\Bindi - Cadastro`), que lista, por **Pool** (posto), as remessas já autorizadas:
+login único com `VIBRA_USUARIO`/`VIBRA_SENHA` (login de cadastro) > home > unidade `VIBRA_UNIDADE`
+(padrão `10076 - POSTO ZEPPE SAO JOSE LTDA`) > Programação > Programação FOB > Cadastrar > Pesquisar >
+Compartimentação > para cada posto com itens pendentes, seleciona o Pool e lê a Lista de Remessas
+(`ProcessModule`):
+- **Pool do posto**: pelo CNPJ (a opção começa com ele: "17272550000162 - POSTO ZEPPE SAO JOSE LTDA
+  (P. SAO JOSE)"); sem CNPJ igual, pelo nome - que **não** é igual ao do portal - comparando as palavras
+  significativas (sem acento, sem POSTO/LTDA/COMERCIO..., `MIN_NAME_SCORE` 60%); sem casar, procura os
+  pedidos em **todos** os Pools (cada lista é lida uma vez por execução).
+- **Item autorizado** = linha com Ordem = nº do pedido na Vibra (sem zeros à esquerda) e produto do
+  portal contido no da Vibra ("Etanol Hidratado" ⊆ "ETANOL HIDRATADO COMBUSTIVEL"; remessa única do
+  pedido vale mesmo com nome diferente). Volume = **soma** das linhas (a Vibra divide a remessa: 10 + 5
+  m³); menor que o solicitado = autorizado parcial.
+- **Não aparece** = ainda não autorizado: **nada é reportado** (o item continua como está no portal).
+- Item já `autorizado` cujo volume na lista caiu (parte já programada numa viagem) **não** é reduzido.
+- **Não detecta mais** "bloqueado" nem "Totalmente Faturado" (só existiam na tela antiga, por pedido).
+As funções da tela antiga (`open_orders_list`, `extract_order_items`...) continuam em `VibraPortal.py`,
+sem uso. O login por unidade (`GET /api/rpa/vibra/unidades/{id}/login`) também deixou de ser usado.
+A lista coletada vai para `pedidos_vibra.csv`. 2FA pela Vibra Token API (`C:\Priortec\Bindi-Email`),
+igual ao Bindi - Cadastro; sem ela, não há token de unidade para cair (o login não é de uma unidade).
+Perfil do Chrome `chrome_profile/lista_remessas` e cookies `vibra_cookies_remessas.json`.
 
 ### Navegação no portal (seletores confirmados via DOM)
 ```
 Login (SSO)        #username, #password, #loginBt
-Home               cn.vibraenergia.com.br/home/#/ (a lista não abre mais por URL direta)
+Home               cn.vibraenergia.com.br/home/#/
 Popup Informativos app-informativo-lateral i.md-icons 'close' (fechar antes de usar o menu)
-Menu lateral       dois layouts: antigo app-menu-item div.main-item span.titulo (expande com
-                   hover) e "NOVA HOME" home-acesso-rapido-lateral (expande clicando em
-                   mat-icon.icone-expandir; div.menu-lateral ganha 'expandido');
-                   Pedidos > Consultar > Pedidos Enviados
-Empresa ativa      div.dados-cliente span.nome (cabeçalho; nome completo no textContent)
-Trocar empresa     i.trigger-grupo-empresa → diálogo "Outras empresas do grupo":
-                   div.grupo-empresa (div.razao-social span + input[type=radio]),
-                   div.footer-grupo-empresa button 'Trocar' / 'Cancelar'
-Meus pedidos       td.mat-column-numeroPedido span.numero-pedido-selecionado  (clicável)
-                   filtro de data: app-meus-pedidos mat-chip ('Cadastrado em X até Y'); o X
-                   (button.mat-mdc-chip-remove) não remove, troca o fim do período para hoje
-                   paginação: mat-paginator mat-select → mat-option '100'
-Detalhe do pedido  app-lista-produtos table.tabela-lista-produtos tbody tr
-                   div.title-produto strong (nome), span.codigo-produto (COD)
-                   td: [Produto, Base, Prazo, Qtd (L), Qtd pendente (L), Preço, Total]
-                   div.nome-imagem-codigo i: 'delete' = aprovado, 'do_disturb_alt' = bloqueado
-Status do pedido   li.detalhes-title 'Status' + li.detalhes-subtitle div.alert (ícone 'info' + texto);
-                   'Totalmente Programado' = em carregamento, sem ícones → produtos aprovados
-                   'Totalmente Faturado' = sem ícones → aprovados + invoiced=true (portal: 'faturado')
+Menu lateral       antigo app-menu-item div.main-item span.titulo (hover) / "NOVA HOME"
+                   home-acesso-rapido-lateral (mat-icon.icone-expandir);
+                   Programação > Programação FOB > Cadastrar
+Unidade ativa      div.dados-cliente span.nome; troca: i.trigger-grupo-empresa > div.grupo-empresa
+                   (div.razao-social span + input[type=radio]) > 'Trocar'
+Pesquisa Remessas  #forumlarioPesquisa:comboBase; input[type=submit][value=Pesquisar] (o visível)
+Compartimentação   #comboPool (select2: selecionar via jQuery .val().trigger('change') e esperar
+                   jQuery.active/jsf.ajax); Lista de Remessas tr#tblRemessas:N:row (só as visíveis -
+                   há cópia para celular): Ação, Produto, Data Limite, Volume (m³ "5,000"), Ordem, Detalhes
 ```
-Não confirmado: navegação para a 2ª página da lista (só a 1ª, com 100 itens, é lida).
 
 ### Stack
 Python 3.11+, `selenium`, `python-dotenv`, `requests`. `PEDIDOS_PATH` (opcional) é um CSV com a coluna
@@ -101,7 +87,7 @@ Python 3.11+, `selenium`, `python-dotenv`, `requests`. `PEDIDOS_PATH` (opcional)
 ├── Framework/
 │   ├── InitModule.py                ← valida .env, credenciais e pré-requisitos
 │   ├── GetDataModule.py             ← pedidos pendentes do Portal Bindi Log (ou PEDIDOS_PATH)
-│   ├── ProcessModule.py             ← login → abre cada pedido → compara portal x Vibra → reporta
+│   ├── ProcessModule.py             ← login → Programação FOB > Cadastrar → Pool de cada posto → Lista de Remessas → reporta
 │   ├── EndModule.py                 ← finalização (fecha o CSV, imprime resumo)
 │   └── RPAFrameworkException.py     ← exceção controlada
 ├── Automation/

@@ -1,38 +1,49 @@
-"""PROCESS — para cada unidade com itens pendentes: login no Canal de Negócios
-Vibra com o usuário/senha da unidade (código 2FA lido do e-mail ou do portal), abre cada
-pedido pendente na lista 'Meus pedidos', compara cada item do Portal Bindi Log
-com o produto correspondente na Vibra (autorizado total/parcial ou bloqueado)
-e reporta a situação ao portal. Erro numa unidade ou num pedido não interrompe os demais."""
+"""PROCESS — confere a autorização dos itens pendentes na Lista de Remessas da tela
+Programação FOB > Cadastrar do Canal de Negócios Vibra (a tela 'Meus pedidos' não
+mostra todos os postos). Um login só (VIBRA_USUARIO, unidade VIBRA_UNIDADE, a mesma
+do projeto Bindi - Cadastro): para cada posto com itens pendentes seleciona o Pool
+dele e procura o nº do pedido (coluna Ordem) + produto na lista. Achou = autorizado
+(volume = soma das linhas); não achou = ainda não autorizado (nada é reportado).
+Erro num posto não interrompe os demais."""
 
 import os
+import re
+import unicodedata
 from typing import Dict, List, Optional
 
 from Automation.VibraPortal import (
     OrderItem,
-    back_to_orders_list,
-    extract_order_items,
+    Shipment,
     go_home,
-    is_invoiced_status,
-    list_order_numbers,
+    list_pools,
     login,
-    open_order_detail,
-    open_orders_list,
-    read_current_company,
-    switch_to_next_company,
+    open_fob_registration,
+    read_shipments,
+    select_company,
+    select_pool,
 )
 from Framework.InitModule import BotConfig
 from Log.LogModule import LogModule
 from Utils.DriverFactory import create_driver, load_cookies, save_cookies
-from Utils.PortalClient import clear_station_token, fetch_station_login, report_item_situations
+from Utils.PortalClient import report_item_situations
 
-COOKIES_PATH_TEMPLATE = "vibra_cookies_{station_id}.json"
+COOKIES_PATH = "vibra_cookies_remessas.json"
+PROFILE_SUBDIR = "lista_remessas"
 QTY_EPSILON_LITERS = 1.0
+AUTHORIZED_STATUS = "autorizado"
 
 SITUATION_TOTAL = "AUTORIZADO TOTAL"
 SITUATION_PARTIAL = "AUTORIZADO PARCIAL"
-SITUATION_BLOCKED = "BLOQUEADO"
-SITUATION_INVOICED = "FATURADO"
-SITUATION_NOT_IN_VIBRA = "NAO ENCONTRADO NA VIBRA"
+SITUATION_NOT_AUTHORIZED = "NAO AUTORIZADO (fora da Lista de Remessas)"
+SITUATION_KEPT = "AUTORIZADO (mantido - parte já programada)"
+LIST_STATUS = "Lista de Remessas"
+
+# Palavras que não ajudam a identificar o posto pelo nome no Pool.
+NAME_STOPWORDS = {
+    "POSTO", "POSTOS", "LTDA", "ME", "EPP", "EIRELI", "SA", "S", "A", "DE", "DA", "DO", "DAS", "DOS", "E",
+    "COMERCIO", "COMBUSTIVEIS", "COMBUSTIVEL", "DERIVADOS", "PETROLEO", "AUTO", "REDE", "P",
+}
+MIN_NAME_SCORE = 0.6
 
 
 def process_items(pending_items: List[dict], config: BotConfig, log_module: LogModule) -> None:
@@ -42,196 +53,200 @@ def process_items(pending_items: List[dict], config: BotConfig, log_module: LogM
         print("[INFO] Nenhum item pendente no Portal Bindi Log - não abrindo o navegador.")
         return
 
-    # Cada unidade tem seu próprio login na Vibra, e 'Meus pedidos' só mostra
-    # os pedidos daquele login.
     items_by_station: Dict[int, List[dict]] = {}
     for item in pending_items:
         items_by_station.setdefault(item["stationId"], []).append(item)
 
-    situations_to_report: List[dict] = []
-    for station_id, station_items in items_by_station.items():
-        print("=" * 55)
-        station_label = station_items[0].get("stationName") or f"id {station_id}"
-        print(f"[INFO] Unidade {station_label}: {len(station_items)} item(ns) pendente(s).")
-        try:
-            situations_to_report.extend(_process_station(station_id, station_items, config, log_module))
-        except Exception as exc:  # noqa: BLE001 - erro numa unidade não pode parar as demais
-            print(f"[ERRO] Falha ao processar a unidade {station_label}: {exc}")
-
-    _report_situations(situations_to_report, config)
-
-
-def _process_station(station_id: int, station_items: List[dict], config: BotConfig, log_module: LogModule) -> List[dict]:
-    station_login = fetch_station_login(config.portal_api_url, config.portal_api_token, station_id)
-    username = station_login.get("username")
-    password = station_login.get("password")
-    if not username or not password:
-        if not config.default_username or not config.default_password:
-            raise RuntimeError(
-                "usuário/senha de login na Vibra não cadastrados - preencha 'Usuário Login Dist.' e "
-                "'Senha Login Dist.' na tela de Unidades do portal, ou VIBRA_USUARIO/VIBRA_SENHA no .env."
-            )
-        print("[INFO] Unidade sem login cadastrado no portal - usando VIBRA_USUARIO/VIBRA_SENHA do .env.")
-        username, password = config.default_username, config.default_password
-    # Código antigo (já usado ou expirado) não pode ser digitado no login novo.
-    clear_station_token(config.portal_api_url, config.portal_api_token, station_id)
-
-    def fetch_mfa_code() -> Optional[str]:
-        return fetch_station_login(config.portal_api_url, config.portal_api_token, station_id).get("token")
-
-    items_by_order: Dict[str, List[dict]] = {}
-    for item in station_items:
-        items_by_order.setdefault(item["distributorOrderNumber"], []).append(item)
-
-    # Perfil e cookies separados por unidade: a sessão do SSO de um login não
-    # pode ser reaproveitada por outra unidade.
-    cookies_path = COOKIES_PATH_TEMPLATE.format(station_id=station_id)
     driver = create_driver(
         headless=config.headless,
-        user_data_dir=os.path.join(config.chrome_user_data_dir, f"station_{station_id}"),
+        user_data_dir=os.path.join(config.chrome_user_data_dir, PROFILE_SUBDIR),
         profile_directory=config.chrome_profile_directory,
         user_agent=config.chrome_user_agent,
         window_size=config.chrome_window_size,
         chrome_binary_path=config.chrome_binary_path,
     )
-
     logged_in = False
     to_report: List[dict] = []
     try:
-        load_cookies(driver, cookies_path)
+        load_cookies(driver, COOKIES_PATH)
         login(
             driver,
-            username,
-            password,
+            config.default_username,
+            config.default_password,
             config.mfa_wait_seconds,
-            fetch_mfa_code,
+            lambda: None,  # login de cadastro não é de uma unidade: sem token informado no portal
             token_api_url=config.token_api_url,
             token_api_token=config.token_api_token,
             token_timeout_seconds=config.token_timeout_seconds,
         )
         logged_in = True
-        save_cookies(driver, cookies_path)
-        open_orders_list(driver)
+        save_cookies(driver, COOKIES_PATH)
+        go_home(driver)
+        select_company(driver, config.company)
+        open_fob_registration(driver)
 
-        # Um login enxerga vários postos do grupo, mas a lista só mostra os
-        # pedidos do posto ativo: pedido não achado fica pendente para o próximo posto.
-        pending_orders = dict(items_by_order)
-        visited_companies = [read_current_company(driver)]
-        while True:
-            company = visited_companies[-1]
-            print("-" * 55)
-            print(f"[INFO] Empresa ativa na Vibra: {company}")
-            _process_listed_orders(driver, company, pending_orders, to_report, log_module)
-            if not pending_orders:
-                break
+        pools = list_pools(driver)
+        print(f"[OK] {len(pools)} posto(s) no Pool da Programação FOB.")
+        shipments_by_pool: Dict[str, List[Shipment]] = {}
 
-            print(f"[INFO] {len(pending_orders)} pedido(s) não encontrado(s) em {company} - procurando em outra empresa do grupo.")
+        for station_id, station_items in items_by_station.items():
+            print("=" * 55)
+            station_label = station_items[0].get("stationName") or f"id {station_id}"
+            print(f"[INFO] Unidade {station_label}: {len(station_items)} item(ns) pendente(s).")
             try:
-                go_home(driver)
-                next_company = switch_to_next_company(driver, visited_companies)
-                if next_company is None:
-                    break
-                visited_companies.append(next_company)
-                open_orders_list(driver)
-            except Exception as exc:  # noqa: BLE001 - falha na troca não pode descartar o que já foi coletado
-                print(f"[ERRO] Falha ao trocar de empresa do grupo (busca encerrada nesta unidade): {exc}")
-                break
-
-        for order_number in pending_orders:
-            print(
-                f"[AVISO] Pedido {order_number} não está na lista 'Meus pedidos' de nenhuma empresa do grupo "
-                f"({', '.join(visited_companies)})."
-            )
+                to_report.extend(_check_station(driver, station_items, pools, shipments_by_pool, log_module))
+            except Exception as exc:  # noqa: BLE001 - erro num posto não pode parar os demais
+                print(f"[ERRO] Falha ao conferir a unidade {station_label}: {exc}")
     finally:
         # Só com login confirmado: cookies de uma tentativa falha sobrescreveriam uma sessão boa.
         if logged_in:
-            save_cookies(driver, cookies_path)
+            save_cookies(driver, COOKIES_PATH)
         try:
             driver.quit()
         except Exception as exc:  # noqa: BLE001 - falha ao encerrar não pode mascarar um erro anterior
             print(f"[AVISO] Falha ao encerrar o Chrome (ignorado): {exc}")
 
-    return to_report
+    _report_situations(to_report, config)
 
 
-def _process_listed_orders(
-    driver, company: str, pending_orders: Dict[str, List[dict]], to_report: List[dict], log_module: LogModule
-) -> None:
-    """Processa os pedidos pendentes que aparecem na lista da empresa ativa e os
-    tira de pending_orders - mesmo com erro no detalhe, para não procurá-los de novo em outra empresa."""
-    listed_orders = list_order_numbers(driver)
-    found = [order for order in pending_orders if order in listed_orders]
-    print(f"[OK] {len(listed_orders)} pedido(s) na lista; {len(found)} pendente(s) encontrado(s) em {company}.")
-
-    for order_number in found:
-        portal_items = pending_orders.pop(order_number)
-        print("-" * 55)
-        try:
-            print(f"[INFO] Abrindo pedido {order_number}...")
-            open_order_detail(driver, order_number)
-            vibra_items = extract_order_items(driver, order_number)
-            to_report.extend(_compare_order(portal_items, vibra_items, log_module))
-        except Exception as exc:  # noqa: BLE001 - erro por pedido não pode parar o loop
-            print(f"[ERRO] Falha ao processar o pedido {order_number}: {exc}")
-        finally:
-            back_to_orders_list(driver)
-
-
-def _compare_order(portal_items: List[dict], vibra_items: List[OrderItem], log_module: LogModule) -> List[dict]:
-    """Casa cada item do portal com o produto da Vibra pelo nome (case-insensitive)
-    e devolve o que deve ser reportado. Itens vindos de PEDIDOS_PATH (sem produto)
-    só registram o que a Vibra mostra - não há item do portal para comparar."""
-    vibra_by_name = {item.product_name.strip().lower(): item for item in vibra_items}
-
-    if not any(item.get("productName") for item in portal_items):
-        for vibra_item in vibra_items:
-            situation = "APROVADO" if vibra_item.approved else SITUATION_BLOCKED
-            print(f"[INFO] {vibra_item.product_name} | {vibra_item.quantity_liters:,.0f} L | {situation} (sem item no portal)")
-            log_module.write_comparison(None, vibra_item, situation)
-        return []
-
-    to_report: List[dict] = []
-    for portal_item in portal_items:
-        vibra_item = vibra_by_name.get(portal_item["productName"].strip().lower())
-        situation = _classify(portal_item, vibra_item)
-        requested_liters = portal_item["requestedQtyM3"] * 1000
-        vibra_liters = f"{vibra_item.quantity_liters:,.0f} L" if vibra_item else "-"
+def _check_station(
+    driver, station_items: List[dict], pools: List[str], shipments_by_pool: Dict[str, List[Shipment]], log_module: LogModule
+) -> List[dict]:
+    """Seleciona o Pool do posto e confere cada item. Se o posto não for achado no
+    Pool (nem por CNPJ nem por nome), procura os pedidos em todos os Pools."""
+    pool = _find_pool(station_items[0], pools)
+    if pool:
+        print(f"[INFO] Pool: {pool}")
+        candidate_pools = [pool]
+    else:
         print(
-            f"[{'OK' if vibra_item else 'AVISO'}] Pedido {portal_item['orderNumber']} | "
-            f"Unidade {portal_item['stationName']} | {portal_item['productName']} | "
-            f"solicitado {requested_liters:,.0f} L | Vibra {vibra_liters} | {situation}"
+            f"[AVISO] Posto '{station_items[0].get('stationName')}' (CNPJ {station_items[0].get('stationTaxId') or '-'}) "
+            "não identificado no Pool - procurando os pedidos em todos os postos."
         )
-        log_module.write_comparison(portal_item, vibra_item, situation)
+        candidate_pools = pools
 
-        if vibra_item is not None:
-            to_report.append(
-                {
-                    "distributorOrderNumber": portal_item["distributorOrderNumber"],
-                    "productName": portal_item["productName"],
-                    "quantityLiters": vibra_item.quantity_liters,
-                    "approved": vibra_item.approved,
-                    "invoiced": is_invoiced_status(vibra_item.order_status),
-                }
-            )
+    shipments: List[Shipment] = []
+    wanted_orders = {_digits(item["distributorOrderNumber"]) for item in station_items}
+    for candidate in candidate_pools:
+        if candidate not in shipments_by_pool:
+            select_pool(driver, candidate)
+            shipments_by_pool[candidate] = read_shipments(driver)
+        pool_shipments = shipments_by_pool[candidate]
+        matching = [s for s in pool_shipments if _digits(s.order_number) in wanted_orders]
+        shipments.extend(matching)
+        if pool:
+            print(f"[INFO] {len(pool_shipments)} remessa(s) na lista do posto.")
+        elif matching:
+            print(f"[INFO] Pedido(s) do posto encontrado(s) no Pool '{candidate}'.")
+        if not pool and {_digits(s.order_number) for s in shipments} >= wanted_orders:
+            break
 
-    portal_names = {item["productName"].strip().lower() for item in portal_items}
-    for name, vibra_item in vibra_by_name.items():
-        if name not in portal_names:
-            print(f"[AVISO] Produto '{vibra_item.product_name}' está no pedido da Vibra mas não entre os itens pendentes do portal.")
-    return to_report
+    results = [_check_item(item, shipments, log_module) for item in station_items]
+    return [result for result in results if result]
 
 
-def _classify(portal_item: dict, vibra_item: Optional[OrderItem]) -> str:
-    if vibra_item is None:
-        return SITUATION_NOT_IN_VIBRA
-    if is_invoiced_status(vibra_item.order_status):
-        return SITUATION_INVOICED
-    if not vibra_item.approved:
-        return SITUATION_BLOCKED
-    requested_liters = portal_item["requestedQtyM3"] * 1000
-    if vibra_item.quantity_liters < requested_liters - QTY_EPSILON_LITERS:
-        return SITUATION_PARTIAL
-    return SITUATION_TOTAL
+def _check_item(item: dict, shipments: List[Shipment], log_module: LogModule) -> Optional[dict]:
+    """Remessas do mesmo pedido (Ordem) e produto: a Vibra divide a remessa em linhas
+    (ex.: 10 m³ + 5 m³), então o volume autorizado é a soma. Devolve o que reportar."""
+    order_number = item["distributorOrderNumber"]
+    same_order = [s for s in shipments if _digits(s.order_number) == _digits(order_number)]
+    product_name = item.get("productName")
+    if product_name:
+        wanted_words = _words(product_name)
+        rows = [s for s in same_order if wanted_words <= _words(s.product_name)]
+        if not rows and same_order and len({_plain(s.product_name) for s in same_order}) == 1:
+            # Uma remessa só no pedido e nome diferente ("Etanol" x "ETANOL HIDRATADO COMBUSTIVEL").
+            print(f"[AVISO] Produto '{product_name}' não bate com '{same_order[0].product_name}' - única remessa do pedido, usando ela.")
+            rows = same_order
+    else:
+        rows = same_order  # PEDIDOS_PATH: sem produto, só registra o que a lista mostra
+
+    label = f"Pedido {item.get('orderNumber') or '-'} | Vibra {order_number} | {product_name or '(sem produto)'}"
+    if not rows:
+        print(f"[INFO] {label}: fora da Lista de Remessas - ainda não autorizado.")
+        log_module.write_comparison(item, None, SITUATION_NOT_AUTHORIZED)
+        return None
+
+    volume_liters = round(sum(s.volume_m3 for s in rows) * 1000, 3)
+    vibra_item = OrderItem(
+        order_number=order_number,
+        order_status=LIST_STATUS,
+        product_name=rows[0].product_name,
+        product_code="",
+        base="",
+        quantity_liters=volume_liters,
+        pending_quantity_liters=volume_liters,
+        approved=True,
+    )
+    if not product_name:
+        print(f"[INFO] {label}: {volume_liters:,.0f} L na Lista de Remessas.")
+        log_module.write_comparison(item, vibra_item, "AUTORIZADO")
+        return None
+
+    # A lista mostra só o saldo ainda não programado: depois de uma viagem cadastrada o
+    # volume cai. Item já autorizado não é reduzido por isso.
+    authorized_m3 = item.get("authorizedQtyM3")
+    if (
+        item.get("distributorStatus") == AUTHORIZED_STATUS
+        and authorized_m3
+        and volume_liters < authorized_m3 * 1000 - QTY_EPSILON_LITERS
+    ):
+        print(f"[INFO] {label}: {volume_liters:,.0f} L na lista (parte já programada) - mantém {authorized_m3 * 1000:,.0f} L autorizados.")
+        log_module.write_comparison(item, vibra_item, SITUATION_KEPT)
+        return None
+
+    requested_liters = item["requestedQtyM3"] * 1000
+    situation = SITUATION_PARTIAL if volume_liters < requested_liters - QTY_EPSILON_LITERS else SITUATION_TOTAL
+    print(f"[OK] {label}: solicitado {requested_liters:,.0f} L | lista {volume_liters:,.0f} L | {situation}")
+    log_module.write_comparison(item, vibra_item, situation)
+    return {
+        "distributorOrderNumber": order_number,
+        "productName": product_name,
+        "quantityLiters": volume_liters,
+        "approved": True,
+        "invoiced": False,
+    }
+
+
+def _find_pool(station_item: dict, pools: List[str]) -> Optional[str]:
+    """O Pool começa com o CNPJ do posto ("17272550000162 - POSTO ZEPPE ..."): casa por
+    ele. Sem CNPJ igual, pelo nome - que não é igual ao do portal ("Rede Zeppe - São
+    José" x "POSTO ZEPPE SAO JOSE LTDA (P. SAO JOSE)"): palavras significativas em comum."""
+    tax_id = re.sub(r"\D", "", station_item.get("stationTaxId") or "")
+    if len(tax_id) == 14:
+        for pool in pools:
+            if re.sub(r"\D", "", pool.split(" - ", 1)[0]) == tax_id:
+                return pool
+
+    best_pool, best_score = None, 0.0
+    for name in (station_item.get("stationDistributorName"), station_item.get("stationName")):
+        wanted = _significant_words(name or "")
+        if not wanted:
+            continue
+        for pool in pools:
+            pool_words = _significant_words(pool.split(" - ", 1)[-1])
+            score = len(wanted & pool_words) / len(wanted)
+            if score > best_score:
+                best_pool, best_score = pool, score
+    return best_pool if best_score >= MIN_NAME_SCORE else None
+
+
+def _plain(text: str) -> str:
+    plain = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode().upper()
+    return " ".join(plain.split())
+
+
+def _words(text: str) -> set:
+    return set(re.findall(r"[A-Z0-9]+", _plain(text)))
+
+
+def _significant_words(text: str) -> set:
+    return {word for word in _words(text) if word not in NAME_STOPWORDS and not word.isdigit()}
+
+
+def _digits(text: str) -> str:
+    """Nº do pedido só com dígitos e sem zeros à esquerda ("0265951309" = "265951309")."""
+    return re.sub(r"\D", "", text or "").lstrip("0")
 
 
 def _report_situations(situations: List[dict], config: BotConfig) -> None:

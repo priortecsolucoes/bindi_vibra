@@ -5,6 +5,8 @@ aplicação Angular Material), exceto onde indicado o contrário.
 """
 
 import re
+import time
+import unicodedata
 from dataclasses import dataclass
 from datetime import date
 from typing import Callable, List, Optional
@@ -20,6 +22,7 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
+from urllib3.exceptions import ReadTimeoutError
 
 from Utils.TokenApiClient import fetch_token, prepare_token
 
@@ -766,3 +769,249 @@ def _parse_liters(raw: str) -> float:
 
 def is_invoiced_status(order_status: str) -> bool:
     return order_status.strip().lower() == INVOICED_STATUS_TEXT.lower()
+
+
+# --------------------------------------------------------------------------
+# Programação FOB > Cadastrar > Lista de Remessas (conferência de autorização)
+# --------------------------------------------------------------------------
+# 'Meus pedidos' não mostra todos os postos; a tela de cadastro da Programação FOB
+# lista, por Pool (posto), as remessas já autorizadas pela Vibra. Pedido/produto que
+# aparece na Lista de Remessas está autorizado; se não aparece, ainda não foi.
+# Tela JSF (select2 + jsf.ajax), a mesma usada pelo projeto Bindi - Cadastro.
+FOB_REGISTRATION_MENU_PATH = ("Programação", "Programação FOB", "Cadastrar")
+# O item final do menu pode ser link/span sem a estrutura de main-item.
+MENU_LEAF_XPATH = (
+    "//app-menu-item//*[self::a or self::span or self::div or self::button]"
+    "[normalize-space()='{title}'][not(*[normalize-space()='{title}'])]"
+    " | //home-acesso-rapido-lateral//*[normalize-space(text())='{title}']"
+)
+SHIPMENT_SEARCH_BASE_ID = "forumlarioPesquisa:comboBase"
+POOL_SELECT_ID = "comboPool"
+SLOW_SCREEN_TIMEOUT = 600
+# Enquanto a tela lenta carrega, o chromedriver segura os comandos e o Selenium desiste
+# da resposta em 120s (ReadTimeoutError) - o navegador segue carregando, então a espera continua.
+SLOW_SCREEN_IGNORED_ERRORS = (ReadTimeoutError, TimeoutException)
+
+
+@dataclass
+class Shipment:
+    """Uma linha da Lista de Remessas (remessa autorizada e ainda com saldo)."""
+
+    product_name: str
+    limit_date: str
+    volume_m3: float
+    order_number: str
+
+
+def select_company(driver: webdriver.Chrome, company_name: str, timeout: int = DEFAULT_TIMEOUT) -> str:
+    """Deixa ativa a unidade company_name (precisa estar na home). O diálogo de troca
+    pode mostrar só o nome, sem o código ("10076 - "), então compara também sem ele."""
+    names = [_plain_text(n) for n in dict.fromkeys([company_name, company_name.split(" - ", 1)[-1]]) if n.strip()]
+    current = read_current_company(driver, timeout)
+    if any(name in _plain_text(current) for name in names):
+        print(f"[INFO] Unidade ativa na Vibra: {current}")
+        return current
+
+    trigger = _wait_clickable(driver, By.CSS_SELECTOR, COMPANY_SWITCH_TRIGGER_SELECTOR, timeout, "seta de troca de empresa")
+    _safe_click(driver, trigger)
+    try:
+        WebDriverWait(driver, timeout).until(
+            lambda d: [o for o in d.find_elements(By.CSS_SELECTOR, COMPANY_OPTION_SELECTOR) if o.is_displayed()]
+        )
+    except TimeoutException as exc:
+        raise RuntimeError("Diálogo 'Outras empresas do grupo' não abriu após clicar na seta.") from exc
+
+    target = None
+    for option in driver.find_elements(By.CSS_SELECTOR, COMPANY_OPTION_SELECTOR):
+        option_names = option.find_elements(By.CSS_SELECTOR, COMPANY_OPTION_NAME_SELECTOR)
+        name = (option_names[0].get_attribute("textContent") or "").strip() if option_names else ""
+        if name and any(wanted in _plain_text(name) for wanted in names):
+            radio = option.find_element(By.CSS_SELECTOR, "input[type=radio]")
+            driver.execute_script("arguments[0].scrollIntoView({block: 'center'}); arguments[0].click();", radio)
+            target = name
+            break
+    button = "Trocar" if target else "Cancelar"
+    _safe_click(driver, _wait_clickable(driver, By.XPATH, COMPANY_FOOTER_BUTTON_XPATH.format(text=button), timeout, button))
+    if not target:
+        raise RuntimeError(
+            f"Unidade '{company_name}' não encontrada entre as unidades deste login na Vibra (ativa: {current}). "
+            "Confira VIBRA_UNIDADE."
+        )
+    print(f"[INFO] Trocando para a unidade {target}...")
+    try:
+        WebDriverWait(driver, COMPANY_SWITCH_TIMEOUT).until(
+            lambda d: _plain_text(target) in _plain_text(_current_company_or_empty(d))
+        )
+    except TimeoutException as exc:
+        raise RuntimeError(f"Troca para a unidade {target} não confirmada em {COMPANY_SWITCH_TIMEOUT}s.") from exc
+    return target
+
+
+def open_fob_registration(driver: webdriver.Chrome, timeout: int = DEFAULT_TIMEOUT) -> None:
+    """Da home até a tela de Compartimentação: menu Programação > Programação FOB >
+    Cadastrar > Pesquisar (a tela seguinte pode demorar minutos)."""
+    _close_informative_popup(driver)
+    print(f"[INFO] Menu > {' > '.join(FOB_REGISTRATION_MENU_PATH)}")
+    _expand_side_menu(driver, FOB_REGISTRATION_MENU_PATH[0], timeout)
+    _open_menu_group(driver, FOB_REGISTRATION_MENU_PATH[0], FOB_REGISTRATION_MENU_PATH[1], timeout)
+    leaf_xpath = MENU_LEAF_XPATH.format(title=FOB_REGISTRATION_MENU_PATH[2])
+    if not _wait_visible(driver, leaf_xpath, 1):
+        _hover_click(driver, _find_visible_menu_entry(driver, FOB_REGISTRATION_MENU_PATH[1], timeout))
+    try:
+        leaf = WebDriverWait(driver, timeout).until(lambda d: _first_visible(d, leaf_xpath))
+    except TimeoutException as exc:
+        raise RuntimeError(f"Item 'Cadastrar' do menu Programação FOB não ficou visível em {timeout}s.") from exc
+    driver.execute_script("arguments[0].scrollIntoView({block: 'nearest'}); arguments[0].click();", leaf)
+
+    time.sleep(1)  # o link pode abrir em outra aba
+    if len(driver.window_handles) > 1:
+        driver.switch_to.window(driver.window_handles[-1])
+
+    print("[INFO] Pesquisa de Remessas > Pesquisar")
+    try:
+        WebDriverWait(driver, SLOW_SCREEN_TIMEOUT, ignored_exceptions=SLOW_SCREEN_IGNORED_ERRORS).until(
+            EC.presence_of_element_located((By.ID, SHIPMENT_SEARCH_BASE_ID))
+        )
+        _wait_page_ready(driver)
+        search_button = WebDriverWait(driver, timeout).until(
+            lambda d: next(
+                (b for b in d.find_elements(By.CSS_SELECTOR, "input[type='submit'][value='Pesquisar']") if b.is_displayed()),
+                False,
+            )
+        )
+    except TimeoutException as exc:
+        raise RuntimeError(
+            f"Tela 'Pesquisa de Remessas' não carregou em {SLOW_SCREEN_TIMEOUT}s. URL atual: {driver.current_url}"
+        ) from exc
+    try:
+        # Clique assíncrono: o chromedriver só responderia quando a tela seguinte terminasse de carregar.
+        driver.execute_script("var b = arguments[0]; setTimeout(function () { b.click(); }, 0);", search_button)
+    except SLOW_SCREEN_IGNORED_ERRORS:
+        pass
+
+    print("[INFO] Aguardando a tela de Compartimentação (pode demorar)...")
+    try:
+        WebDriverWait(
+            driver, SLOW_SCREEN_TIMEOUT, poll_frequency=1, ignored_exceptions=SLOW_SCREEN_IGNORED_ERRORS
+        ).until(EC.presence_of_element_located((By.ID, POOL_SELECT_ID)))
+    except TimeoutException as exc:
+        raise RuntimeError(f"Tela de Compartimentação não carregou em {SLOW_SCREEN_TIMEOUT}s após 'Pesquisar'.") from exc
+    _wait_page_ready(driver)
+    _install_ajax_monitor(driver)
+
+
+def list_pools(driver: webdriver.Chrome) -> List[str]:
+    """Opções do combo Pool ("17272550000162 - POSTO ZEPPE SAO JOSE LTDA (P. SAO JOSE)")."""
+    options = driver.execute_script(
+        """
+        var s = document.getElementById(arguments[0]);
+        return s ? Array.from(s.options).map(function (o) { return o.text.trim(); }) : null;
+        """,
+        POOL_SELECT_ID,
+    )
+    if options is None:
+        raise RuntimeError("Combo Pool (#comboPool) não está na tela de Compartimentação.")
+    return [o for o in options if o and not o.upper().startswith("SELECIONE")]
+
+
+def select_pool(driver: webdriver.Chrome, pool_text: str) -> None:
+    """Seleciona o Pool via jQuery + 'change' (digitar no select2 se perde na
+    re-renderização do JSF) e espera a Lista de Remessas recarregar."""
+    selected = driver.execute_script(
+        """
+        var s = document.getElementById(arguments[0]);
+        for (var i = 0; i < s.options.length; i++) {
+            if (s.options[i].text.trim() === arguments[1]) {
+                if (s.selectedIndex === i) return 'same';
+                try { jQuery(s).select2('close'); } catch (e) {}
+                jQuery(s).val(s.options[i].value).trigger('change');
+                return 'changed';
+            }
+        }
+        return null;
+        """,
+        POOL_SELECT_ID,
+        pool_text,
+    )
+    if selected is None:
+        raise RuntimeError(f"Pool '{pool_text}' não está mais no combo da Compartimentação.")
+    if selected == "changed":
+        _wait_page_ready(driver)
+    current = driver.execute_script(
+        "var s = document.getElementById(arguments[0]); return s.options[s.selectedIndex].text.trim();", POOL_SELECT_ID
+    )
+    if current != pool_text:
+        raise RuntimeError(f"Pool ficou em '{current}' em vez de '{pool_text}'.")
+
+
+def read_shipments(driver: webdriver.Chrome) -> List[Shipment]:
+    """Linhas visíveis da Lista de Remessas (tr#tblRemessas:N:row - há cópia oculta para
+    celular): Ação, Produto, Data Limite, Volume (m³, "5,000"), Ordem, Detalhes."""
+    rows = driver.execute_script(
+        """
+        return Array.from(document.querySelectorAll('tr[id^="tblRemessas:"]'))
+            .filter(function (tr) { return /:row$/.test(tr.id) && tr.offsetParent !== null; })
+            .map(function (tr) {
+                return Array.from(tr.querySelectorAll(':scope > td')).map(function (td) {
+                    return (td.textContent || '').replace(/\\s+/g, ' ').trim();
+                });
+            });
+        """
+    )
+    shipments = []
+    for cells in rows or []:
+        if len(cells) < 5 or not cells[4]:
+            continue
+        shipments.append(
+            Shipment(product_name=cells[1], limit_date=cells[2], volume_m3=_parse_m3(cells[3]), order_number=cells[4])
+        )
+    return shipments
+
+
+def _parse_m3(text: str) -> float:
+    # Volume com 3 casas e vírgula decimal: "10,000" = 10 m³, "1.234,500" = 1234,5 m³.
+    try:
+        return float(text.replace(".", "").replace(",", "."))
+    except ValueError:
+        return 0.0
+
+
+def _plain_text(text: str) -> str:
+    plain = unicodedata.normalize("NFKD", text or "").encode("ascii", "ignore").decode().upper()
+    return " ".join(plain.split())
+
+
+def _install_ajax_monitor(driver: webdriver.Chrome) -> None:
+    """Conta as requisições AJAX do JSF (jsf.ajax) para sabermos quando terminam."""
+    driver.execute_script(
+        """
+        if (window.__ajaxMonInstalado) return;
+        window.__ajaxPendentes = 0;
+        if (window.jsf && jsf.ajax) {
+            jsf.ajax.addOnEvent(function (d) {
+                if (d.status === 'begin') window.__ajaxPendentes++;
+                if (d.status === 'success') window.__ajaxPendentes = Math.max(0, window.__ajaxPendentes - 1);
+            });
+            jsf.ajax.addOnError(function () { window.__ajaxPendentes = Math.max(0, window.__ajaxPendentes - 1); });
+        }
+        window.__ajaxMonInstalado = true;
+        """
+    )
+
+
+def _wait_page_ready(driver: webdriver.Chrome, timeout: int = SLOW_SCREEN_TIMEOUT) -> None:
+    """Espera document.readyState, jQuery.active e o AJAX do JSF zerarem."""
+    time.sleep(0.5)  # dá tempo da requisição começar
+    try:
+        WebDriverWait(driver, timeout, poll_frequency=0.5, ignored_exceptions=SLOW_SCREEN_IGNORED_ERRORS).until(
+            lambda d: d.execute_script(
+                """
+                if (document.readyState !== 'complete') return false;
+                if (window.jQuery && jQuery.active > 0) return false;
+                if (window.__ajaxPendentes && window.__ajaxPendentes > 0) return false;
+                return true;
+                """
+            )
+        )
+    except TimeoutException as exc:
+        raise RuntimeError(f"A página não terminou de carregar (AJAX pendente) em {timeout}s.") from exc

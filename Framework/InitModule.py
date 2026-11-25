@@ -12,6 +12,7 @@ from Utils.DriverFactory import resolve_chrome_binary
 from Utils.TokenApiClient import check_health
 
 DEFAULT_TOKEN_API_URL = "https://emailtokenreader.up.railway.app"
+DEFAULT_COMPANY = "10076 - POSTO ZEPPE SAO JOSE LTDA"
 
 
 @dataclass
@@ -32,6 +33,7 @@ class BotConfig:
     portal_api_url: str
     portal_api_token: str
     portal_pending_days: int
+    company: str
 
 
 def initialize() -> BotConfig:
@@ -66,9 +68,17 @@ def initialize() -> BotConfig:
             f"MFA_WAIT_SECONDS deve ser um número inteiro; valor recebido: {raw_mfa_wait!r}"
         ) from exc
 
-    # Login padrão na Vibra: vale para as unidades sem usuário/senha no cadastro do portal.
+    # Login de cadastro na Vibra (o mesmo do projeto Bindi - Cadastro): a autorização é
+    # conferida na Lista de Remessas da Programação FOB, que lista todos os postos pelo Pool.
     default_username = os.environ.get("VIBRA_USUARIO", "").strip() or None
     default_password = os.environ.get("VIBRA_SENHA", "").strip() or None
+    if not default_username or not default_password:
+        raise RPAFrameworkException(
+            "Defina VIBRA_USUARIO e VIBRA_SENHA no .env (login de cadastro da Vibra, o mesmo do projeto "
+            "Bindi - Cadastro) - a autorização é conferida na tela de Programação FOB > Cadastrar."
+        )
+    # Unidade ativada na home antes de abrir a Programação FOB: o Pool dela lista todos os postos.
+    company = os.environ.get("VIBRA_UNIDADE", "").strip() or DEFAULT_COMPANY
 
     # Vibra Token API (projeto Bindi-Email): lê no Gmail o código de 2FA. Sem ela
     # (ou se o código não chegar), vale o token informado na tela de Unidades do portal.
@@ -127,5 +137,6 @@ def initialize() -> BotConfig:
         portal_api_url=portal_api_url,
         portal_api_token=portal_api_token,
         portal_pending_days=portal_pending_days,
+        company=company,
     )
 
