@@ -141,25 +141,56 @@ def _check_station(
         if not pool and {_digits(s.order_number) for s in shipments} >= wanted_orders:
             break
 
-    results = [_check_item(item, shipments, log_module) for item in station_items]
+    items_by_order: Dict[str, List[dict]] = {}
+    for item in station_items:
+        items_by_order.setdefault(_digits(item["distributorOrderNumber"]), []).append(item)
+    results = []
+    for order_key, order_items in items_by_order.items():
+        same_order = [s for s in shipments if _digits(s.order_number) == order_key]
+        rows_by_item = _assign_rows(order_items, same_order)
+        results.extend(_check_item(item, rows_by_item[index], log_module) for index, item in enumerate(order_items))
     return [result for result in results if result]
 
 
-def _check_item(item: dict, shipments: List[Shipment], log_module: LogModule) -> Optional[dict]:
-    """Remessas do mesmo pedido (Ordem) e produto: a Vibra divide a remessa em linhas
-    (ex.: 10 m³ + 5 m³), então o volume autorizado é a soma. Devolve o que reportar."""
+def _assign_rows(order_items: List[dict], same_order: List[Shipment]) -> List[List[Shipment]]:
+    """Distribui as linhas da Lista de Remessas de um pedido entre os itens dele: cada
+    linha vai para UM item só - o de nome mais específico contido no produto da Vibra.
+    Ex.: "GASOLINA C COMUM ADIT PETROBRAS GRID" vai para "Gasolina Comum C Adit Petrobras
+    Grid", não para "Gasolina Comum C" (cujas palavras também estão nela). A remessa única
+    com nome diferente ("Etanol" x "ETANOL HIDRATADO COMBUSTIVEL") só vale para pedido com
+    um item: com mais itens não dá para saber de qual produto ela é."""
+    if not order_items[0].get("productName"):
+        return [same_order for _ in order_items]  # PEDIDOS_PATH: sem produto, só registra o que a lista mostra
+    assigned: List[List[Shipment]] = [[] for _ in order_items]
+    for row in same_order:
+        row_words = _words(row.product_name)
+        candidates = [
+            (len(_words(item["productName"])), index)
+            for index, item in enumerate(order_items)
+            if _words(item["productName"]) <= row_words
+        ]
+        if candidates:
+            best = max(length for length, _ in candidates)
+            # Empate = mesmo produto em mais de um item do pedido: a linha vale para todos eles.
+            for length, index in candidates:
+                if length == best:
+                    assigned[index].append(row)
+    if len(order_items) == 1 and not assigned[0] and len({_plain(s.product_name) for s in same_order}) == 1:
+        item = order_items[0]
+        print(
+            f"[AVISO] Produto '{item['productName']}' não bate com '{same_order[0].product_name}' - "
+            "única remessa do pedido (de um item só), usando ela."
+        )
+        assigned[0] = list(same_order)
+    return assigned
+
+
+def _check_item(item: dict, rows: List[Shipment], log_module: LogModule) -> Optional[dict]:
+    """rows = linhas da Lista de Remessas deste item (_assign_rows): a Vibra divide a
+    remessa em linhas (ex.: 10 m³ + 5 m³), então o volume autorizado é a soma.
+    Devolve o que reportar."""
     order_number = item["distributorOrderNumber"]
-    same_order = [s for s in shipments if _digits(s.order_number) == _digits(order_number)]
     product_name = item.get("productName")
-    if product_name:
-        wanted_words = _words(product_name)
-        rows = [s for s in same_order if wanted_words <= _words(s.product_name)]
-        if not rows and same_order and len({_plain(s.product_name) for s in same_order}) == 1:
-            # Uma remessa só no pedido e nome diferente ("Etanol" x "ETANOL HIDRATADO COMBUSTIVEL").
-            print(f"[AVISO] Produto '{product_name}' não bate com '{same_order[0].product_name}' - única remessa do pedido, usando ela.")
-            rows = same_order
-    else:
-        rows = same_order  # PEDIDOS_PATH: sem produto, só registra o que a lista mostra
 
     label = f"Pedido {item.get('orderNumber') or '-'} | Vibra {order_number} | {product_name or '(sem produto)'}"
     if not rows:
