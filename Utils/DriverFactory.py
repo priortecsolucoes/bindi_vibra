@@ -99,11 +99,21 @@ def _diagnose_chrome_binary(chrome_binary_path: Optional[str]) -> None:
     ):
         try:
             result = subprocess.run([binary, *args], capture_output=True, text=True, timeout=30)
-            print(f"[INFO] Diagnóstico Chrome: `{binary} {' '.join(args)}` -> exit={result.returncode}")
+            if result.returncode == 0:
+                if args == ["--version"]:
+                    print(f"[INFO] {result.stdout.strip()}")
+                continue
+
+            # Container sem D-Bus: o Chrome sempre reclama disso e segue normal - só polui o log.
+            stderr = "\n".join(
+                line for line in result.stderr.splitlines()
+                if "dbus" not in line.lower() and line.strip()
+            )
+            print(f"[AVISO] Diagnóstico Chrome: `{binary} {' '.join(args)}` -> exit={result.returncode}")
             if result.stdout.strip():
-                print(f"[INFO] Diagnóstico Chrome (stdout): {result.stdout.strip()[:500]}")
-            if result.stderr.strip():
-                print(f"[INFO] Diagnóstico Chrome (stderr): {result.stderr.strip()[:1500]}")
+                print(f"[AVISO] Diagnóstico Chrome (stdout): {result.stdout.strip()[:500]}")
+            if stderr:
+                print(f"[AVISO] Diagnóstico Chrome (stderr): {stderr[:1500]}")
         except Exception as exc:  # noqa: BLE001 - diagnóstico não pode derrubar a execução
             print(f"[AVISO] Falha ao rodar diagnóstico do Chrome ({args}): {exc}")
 
