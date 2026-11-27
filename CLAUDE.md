@@ -165,8 +165,8 @@ toda a execução. `write_value(row_index, column_name, value)`. Fecha no `EndMo
 Railway, via `Dockerfile` (Python 3.11-slim + Google Chrome) + `railway.json`
 (`cronSchedule: "*/30 * * * *"`, `restartPolicyType: "NEVER"`). Variáveis de ambiente no
 dashboard do Railway (nunca no Dockerfile): `PORTAL_API_URL`, `PORTAL_API_TOKEN`,
-`VIBRA_TOKEN_API_URL`, `VIBRA_TOKEN_API_TOKEN` (o login na
-Vibra vem do cadastro de Unidades). `CHROME_HEADLESS=1`
+`VIBRA_TOKEN_API_URL`, `VIBRA_TOKEN_API_TOKEN`, `VIBRA_USUARIO`, `VIBRA_SENHA` (login de cadastro,
+o mesmo do Bindi - Cadastro) e, opcional, `VIBRA_UNIDADE`. `CHROME_HEADLESS=1`
 já vem fixo no Dockerfile (a Akamai da Vibra dá "Access Denied" para `HeadlessChrome` no
 User-Agent; o `DriverFactory` troca por `Chrome` em headless). `main.py` roda uma vez e encerra;
 quem repete a execução é o cron do Railway. No container o perfil/cookies não persistem entre execuções (sem

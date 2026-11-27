@@ -152,12 +152,8 @@ def login(
             print(f"[AVISO] Falha ao preparar a leitura do código no e-mail: {exc}")
             token_api_url = None
 
-    username_field = driver.find_element(By.ID, "username")
-    username_field.clear()
-    username_field.send_keys(username)
-    password_field = driver.find_element(By.ID, "password")
-    password_field.clear()
-    password_field.send_keys(password)
+    _fill_login_field(driver, "username", username, timeout)
+    _fill_login_field(driver, "password", password, timeout)
     driver.find_element(By.ID, "loginBt").click()
 
     try:
@@ -165,9 +161,11 @@ def login(
             lambda d: d.find_elements(By.CSS_SELECTOR, MENU_SELECTOR) or _is_mfa_screen(d)
         )
     except TimeoutException as exc:
+        # O SSO (Keycloak) devolve senha errada, conta bloqueada, captcha etc. todos na
+        # mesma URL login-actions/authenticate - só o texto da tela diz qual foi.
         raise RuntimeError(
             "Login não confirmado: a home do portal não carregou. "
-            f"Verifique usuário/senha. URL atual: {driver.current_url}"
+            f"URL atual: {driver.current_url} | Texto da tela do SSO: {_page_text(driver)}"
         ) from exc
 
     if _is_mfa_screen(driver):
@@ -256,6 +254,47 @@ def _submit_mfa_code(driver: webdriver.Chrome, code: str) -> bool:
     inputs[0].clear()
     inputs[0].send_keys(code, Keys.ENTER)
     return True
+
+
+def _fill_login_field(driver: webdriver.Chrome, field_id: str, value: str, timeout: int) -> None:
+    """Preenche um campo da tela de login do SSO e confere o valor. A senha
+    chegou a ser enviada vazia (send_keys sem efeito no #password), e o SSO só
+    devolve a mesma tela com o usuário preenchido - sem dizer o motivo."""
+    try:
+        field = WebDriverWait(driver, timeout).until(
+            lambda d: next((e for e in d.find_elements(By.ID, field_id) if e.is_displayed() and e.is_enabled()), None)
+        )
+    except TimeoutException as exc:
+        total = len(driver.find_elements(By.ID, field_id))
+        raise RuntimeError(
+            f"Campo #{field_id} da tela de login não ficou visível ({total} encontrado(s) no DOM). "
+            f"URL atual: {driver.current_url}"
+        ) from exc
+
+    field.click()
+    field.clear()
+    field.send_keys(value)
+    if field.get_attribute("value") == value:
+        return
+
+    print(f"[AVISO] Campo #{field_id} não recebeu o texto digitado - preenchendo via JavaScript.")
+    driver.execute_script(
+        "arguments[0].value = arguments[1];"
+        "arguments[0].dispatchEvent(new Event('input', {bubbles: true}));"
+        "arguments[0].dispatchEvent(new Event('change', {bubbles: true}));",
+        field,
+        value,
+    )
+    if field.get_attribute("value") != value:
+        raise RuntimeError(f"Não foi possível preencher o campo #{field_id} da tela de login do SSO.")
+
+
+def _page_text(driver: webdriver.Chrome, limit: int = 800) -> str:
+    try:
+        text = " ".join(driver.find_element(By.TAG_NAME, "body").text.split())
+    except Exception as exc:  # noqa: BLE001 - só complementa a mensagem de erro
+        return f"(não foi possível ler: {exc})"
+    return text[:limit] or "(vazia)"
 
 
 def _is_mfa_screen(driver: webdriver.Chrome) -> bool:
