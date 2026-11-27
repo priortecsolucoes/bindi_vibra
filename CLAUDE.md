@@ -34,8 +34,8 @@ Bot Python (Selenium) que confere no **Canal de Negócios Vibra** se os pedidos 
 pendentes em `GET /api/rpa/vibra/pendentes` (pedido, nº na Vibra, unidade com **CNPJ** `stationTaxId`
 e nome na distribuidora `stationDistributorName`, produto, quantidade solicitada, `distributorStatus` e
 `authorizedQtyM3` atuais) e reporta em `POST /api/rpa/vibra/situacao`
-(`{items: [{distributorOrderNumber, productName, quantityLiters, approved, invoiced}]}`; o portal grava
-`order_item.distributor_status = 'autorizado'` + `authorized_qty_m3`; resposta `{updated, notFound, failed}`).
+(`{items: [{distributorOrderNumber, productName, quantityLiters, approved, invoiced, notAuthorized?}]}`; o portal grava
+`order_item.distributor_status = 'autorizado'` + `authorized_qty_m3` (ou `'nao_autorizado'`, ver abaixo); resposta `{updated, notFound, failed}`).
 
 **Onde confere (desde 25/11/2026):** a tela "Pedidos > Consultar" ("Meus pedidos") não mostra todos os
 postos, então a conferência é na **Lista de Remessas** da tela **Programação FOB > Cadastrar** (a mesma
@@ -52,7 +52,13 @@ Compartimentação > para cada posto com itens pendentes, seleciona o Pool e lê
   portal contido no da Vibra ("Etanol Hidratado" ⊆ "ETANOL HIDRATADO COMBUSTIVEL"; remessa única do
   pedido vale mesmo com nome diferente). Volume = **soma** das linhas (a Vibra divide a remessa: 10 + 5
   m³); menor que o solicitado = autorizado parcial.
-- **Não aparece** = ainda não autorizado: **nada é reportado** (o item continua como está no portal).
+- **Não aparece** = ainda não autorizado: **nada é reportado** (o item continua como está no portal),
+  **exceto** se outro item do mesmo pedido estiver autorizado (na lista agora ou já `autorizado` no portal):
+  aí vai `approved: false, notAuthorized: true` e o portal grava `distributor_status = 'nao_autorizado'`
+  (sem volume autorizado), com o símbolo ⊗ laranja na fila, no compartimento e no cartão do pedido
+  ("só os outros itens deste pedido foram autorizados"). Item já `autorizado` não é rebaixado (fora da
+  lista = remessa já programada). Linha do pedido na lista sem item correspondente (nome de produto
+  diferente) impede a marcação (`[AVISO]`). Se o item aparecer depois, vira `autorizado` normalmente.
 - Item já `autorizado` cujo volume na lista caiu (parte já programada numa viagem) **não** é reduzido.
 - **Não detecta mais** "bloqueado" nem "Totalmente Faturado" (só existiam na tela antiga, por pedido).
 As funções da tela antiga (`open_orders_list`, `extract_order_items`...) continuam em `VibraPortal.py`,

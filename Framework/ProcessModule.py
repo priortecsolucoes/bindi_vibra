@@ -3,7 +3,9 @@ Programação FOB > Cadastrar do Canal de Negócios Vibra (a tela 'Meus pedidos'
 mostra todos os postos). Um login só (VIBRA_USUARIO, unidade VIBRA_UNIDADE, a mesma
 do projeto Bindi - Cadastro): para cada posto com itens pendentes seleciona o Pool
 dele e procura o nº do pedido (coluna Ordem) + produto na lista. Achou = autorizado
-(volume = soma das linhas); não achou = ainda não autorizado (nada é reportado).
+(volume = soma das linhas); não achou = ainda não autorizado (nada é reportado), a não
+ser que outro item do mesmo pedido esteja autorizado: aí o item vai ao portal como
+'não autorizado' (só os outros itens do pedido foram autorizados).
 Erro num posto não interrompe os demais."""
 
 import os
@@ -36,6 +38,7 @@ SITUATION_TOTAL = "AUTORIZADO TOTAL"
 SITUATION_PARTIAL = "AUTORIZADO PARCIAL"
 SITUATION_NOT_AUTHORIZED = "NAO AUTORIZADO (fora da Lista de Remessas)"
 SITUATION_KEPT = "AUTORIZADO (mantido - parte já programada)"
+SITUATION_ONLY_OTHERS = "NAO AUTORIZADO (só os outros itens do pedido foram autorizados)"
 LIST_STATUS = "Lista de Remessas"
 
 # Palavras que não ajudam a identificar o posto pelo nome no Pool.
@@ -148,8 +151,51 @@ def _check_station(
     for order_key, order_items in items_by_order.items():
         same_order = [s for s in shipments if _digits(s.order_number) == order_key]
         rows_by_item = _assign_rows(order_items, same_order)
-        results.extend(_check_item(item, rows_by_item[index], log_module) for index, item in enumerate(order_items))
+        others_authorized = _order_partially_authorized(order_items, rows_by_item, same_order)
+        for index, item in enumerate(order_items):
+            if not rows_by_item[index] and others_authorized:
+                results.append(_not_authorized_item(item, log_module))
+            else:
+                results.append(_check_item(item, rows_by_item[index], log_module))
     return [result for result in results if result]
+
+
+def _order_partially_authorized(order_items: List[dict], rows_by_item: List[List[Shipment]], same_order: List[Shipment]) -> bool:
+    """True se algum item do pedido está autorizado (na lista agora ou já autorizado no
+    portal) e outro não apareceu. Linha do pedido que não casou com nenhum item pode ser
+    justamente o item que falta, com outro nome de produto: aí não dá para afirmar nada."""
+    if not order_items[0].get("productName") or all(rows_by_item):
+        return False
+    assigned = {id(row) for rows in rows_by_item for row in rows}
+    unassigned = [row for row in same_order if id(row) not in assigned]
+    if unassigned:
+        print(
+            f"[AVISO] Pedido Vibra {order_items[0]['distributorOrderNumber']}: remessa(s) "
+            f"{', '.join(sorted({row.product_name for row in unassigned}))} sem produto correspondente no portal - "
+            "item(ns) fora da lista não marcados como não autorizados."
+        )
+        return False
+    return any(rows_by_item) or any(item.get("distributorStatus") == AUTHORIZED_STATUS for item in order_items)
+
+
+def _not_authorized_item(item: dict, log_module: LogModule) -> Optional[dict]:
+    """Item fora da Lista de Remessas com outro item do mesmo pedido autorizado. Item já
+    autorizado não é rebaixado: sumir da lista é a remessa toda já programada."""
+    label = f"Pedido {item.get('orderNumber') or '-'} | Vibra {item['distributorOrderNumber']} | {item['productName']}"
+    if item.get("distributorStatus") == AUTHORIZED_STATUS:
+        print(f"[INFO] {label}: fora da lista, mas já autorizado (remessa já programada) - mantido.")
+        log_module.write_comparison(item, None, SITUATION_KEPT)
+        return None
+    print(f"[AVISO] {label}: fora da Lista de Remessas - só os outros itens do pedido foram autorizados.")
+    log_module.write_comparison(item, None, SITUATION_ONLY_OTHERS)
+    return {
+        "distributorOrderNumber": item["distributorOrderNumber"],
+        "productName": item["productName"],
+        "quantityLiters": 0,
+        "approved": False,
+        "notAuthorized": True,
+        "invoiced": False,
+    }
 
 
 def _assign_rows(order_items: List[dict], same_order: List[Shipment]) -> List[List[Shipment]]:
