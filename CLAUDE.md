@@ -51,7 +51,8 @@ Compartimentação > para cada posto com itens pendentes, seleciona o Pool e lê
 - **Item autorizado** = linha com Ordem = nº do pedido na Vibra (sem zeros à esquerda) e produto do
   portal contido no da Vibra ("Etanol Hidratado" ⊆ "ETANOL HIDRATADO COMBUSTIVEL"; remessa única do
   pedido vale mesmo com nome diferente). Volume = **soma** das linhas (a Vibra divide a remessa: 10 + 5
-  m³); menor que o solicitado = autorizado parcial.
+  m³); menor que o solicitado = autorizado parcial; maior ou igual = autorizado total (o bot envia o
+  volume da Vibra e o portal limita `authorized_qty_m3` ao solicitado).
 - **Não aparece** = ainda não autorizado: **nada é reportado** (o item continua como está no portal),
   **exceto** se outro item do mesmo pedido estiver autorizado (na lista agora ou já `autorizado` no portal):
   aí vai `approved: false, notAuthorized: true` e o portal grava `distributor_status = 'nao_autorizado'`
