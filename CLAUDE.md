@@ -164,11 +164,15 @@ toda a execução. `write_value(row_index, column_name, value)`. Fecha no `EndMo
 
 ## Deploy
 Railway, via `Dockerfile` (Python 3.11-slim + Google Chrome) + `railway.json`
-(`cronSchedule: "*/30 * * * *"`, `restartPolicyType: "NEVER"`). Variáveis de ambiente no
+(`restartPolicyType: "ON_FAILURE"`, **sem Cron Schedule**, nem no dashboard). Variáveis de ambiente no
 dashboard do Railway (nunca no Dockerfile): `PORTAL_API_URL`, `PORTAL_API_TOKEN`,
 `VIBRA_TOKEN_API_URL`, `VIBRA_TOKEN_API_TOKEN`, `VIBRA_USUARIO`, `VIBRA_SENHA` (login de cadastro,
 o mesmo do Bindi - Cadastro) e, opcional, `VIBRA_UNIDADE`. `CHROME_HEADLESS=1`
 já vem fixo no Dockerfile (a Akamai da Vibra dá "Access Denied" para `HeadlessChrome` no
-User-Agent; o `DriverFactory` troca por `Chrome` em headless). `main.py` roda uma vez e encerra;
-quem repete a execução é o cron do Railway. No container o perfil/cookies não persistem entre execuções (sem
-volume), então cada execução pede um código 2FA novo por unidade.
+User-Agent; o `DriverFactory` troca por `Chrome` em headless).
+
+Serviço contínuo: `main.py` repete o pipeline a cada `SCHEDULE_INTERVAL_MINUTES` (padrão 5; 0 = uma vez) e,
+entre os ciclos, consulta `POST /api/rpa/execucao` a cada `RUN_REQUEST_POLL_SECONDS` (padrão 1): o botão
+"Executar agora" do portal grava `agent_heartbeat.run_requested_at` e a consulta lê e limpa o campo.
+`RUN_REQUEST_TIMEOUT_SECONDS` (10) e `RUN_REQUEST_ERROR_WAIT_SECONDS` (30) valem para o portal fora do ar.
+Perfil/cookies persistem entre ciclos, mas não entre deploys (sem volume): cada deploy pede um código 2FA novo.

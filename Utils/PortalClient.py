@@ -38,6 +38,21 @@ def fetch_pending_items(base_url: str, token: str, days_ahead: int) -> List[dict
     return items
 
 
+def claim_run_request(session: requests.Session, base_url: str, token: str, agent_code: str, timeout: float) -> bool:
+    """POST /api/rpa/execucao - True se alguém clicou em "Executar agora" no portal; o
+    portal já limpa o pedido nesta consulta. Levanta RuntimeError: quem chama só avisa."""
+    url = f"{base_url.rstrip('/')}/api/rpa/execucao"
+    try:
+        response = session.post(url, headers=_headers(token), json={"agentCode": agent_code}, timeout=timeout)
+        if response.status_code != 200:
+            raise RuntimeError(
+                f"Portal Bindi Log recusou a consulta de execução (HTTP {response.status_code}): {response.text[:200]}"
+            )
+        return bool(response.json().get("runRequested"))
+    except (requests.RequestException, ValueError) as exc:
+        raise RuntimeError(f"Falha ao consultar pedidos de execução no Portal Bindi Log ({url}): {exc}") from exc
+
+
 def report_item_situations(base_url: str, token: str, items: List[dict]) -> dict:
     """POST /api/rpa/vibra/situacao - reporta a situação de cada produto
     (distributorOrderNumber, productName, quantityLiters, approved, invoiced).
